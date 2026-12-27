@@ -55,7 +55,7 @@ return [
     'delete_confirmation_title' => 'Element silindi',
     'delete_confirmation_message' => 'Element uğurla silindi.',
     'delete_confirmation_not_title' => 'SİLİNMƏDİ',
-    'delete_confirmation_not_message' => "Xəta baş verdi. Element silinməmiş ola bilər.",
+    'delete_confirmation_not_message' => 'Xəta baş verdi. Element silinməmiş ola bilər.',
     'delete_confirmation_not_deleted_title' => 'Silinmədi',
     'delete_confirmation_not_deleted_message' => 'Heç nə baş vermədi. Elementiniz təhlükəsizdir.',
 
