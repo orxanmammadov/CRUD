@@ -423,6 +423,26 @@ class UploadersValidationTest extends BaseDBCrudPanel
         ]);
     }
 
+    public function test_invalid_first_file_is_rejected_when_the_hidden_input_is_populated()
+    {
+        $selected = json_encode([
+            ['name' => 'avatar1.pdf', 'type' => 'application/pdf'],
+            ['name' => 'avatar2.jpg', 'type' => 'image/jpeg'],
+        ]);
+
+        $response = $this->sendFormWithFiles('POST', $this->testBaseUrl, ['upload_multiple' => [$selected]], [], [
+            'upload' => $this->getUploadedFile('avatar1.jpg'),
+            'upload_multiple' => [
+                $this->getUploadedFile('avatar1.pdf', 'application/pdf'),
+                $this->getUploadedFile('avatar2.jpg'),
+            ],
+        ]);
+
+        $response->assertSessionHasErrors('upload_multiple');
+        $this->assertDatabaseCount('uploaders', 0);
+        $this->assertSame([], Storage::disk('uploaders')->allFiles());
+    }
+
     public function test_single_upload_checks_type_before_storing_any_files()
     {
         $response = $this->sendFormWithFiles('POST', $this->testBaseUrl, ['upload' => ''], [], [

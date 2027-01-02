@@ -4,6 +4,8 @@ namespace Backpack\CRUD\app\Library\CrudPanel\Traits;
 
 use Backpack\CRUD\app\Library\Validation\Rules\BackpackCustomRule;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
@@ -130,6 +132,8 @@ trait Validation
      */
     public function validateRequest()
     {
+        $this->removeUploadMultipleTextThatCollidesWithFiles();
+
         $formRequest = $this->getFormRequest();
 
         $rules = $this->getOperationSetting('validationRules') ?? [];
@@ -165,6 +169,79 @@ trait Validation
         $this->validateJsonEncodedInputs($request, $rules, $messages, $attributes);
 
         return $request;
+    }
+
+    /**
+     * The `upload_multiple` field sends a hidden text input with the same name as its file input,
+     * and its JS writes the selected file names into it. So the first file and that text share
+     * a key. Laravel 12.78 and 13.49 fail validation with "failed to upload" whenever a non-empty
+     * input shares a key with an uploaded file. Leave other collisions for Laravel to reject.
+     */
+    private function removeUploadMultipleTextThatCollidesWithFiles(): void
+    {
+        // FormRequest resolves from the application request, which can differ from the panel's.
+        $requests = [];
+        foreach ([$this->getRequest(), app('request')] as $request) {
+            if ($request->files->count()) {
+                $requests[spl_object_id($request)] = $request;
+            }
+        }
+
+        if (! $requests) {
+            return;
+        }
+
+        $keys = [];
+
+        foreach ($this->getCleanStateFields() as $field) {
+            if (! is_string($field['name'] ?? null)) {
+                continue;
+            }
+
+            if (($field['type'] ?? null) === 'upload_multiple') {
+                $keys[] = [$field['name'], null];
+            }
+
+            foreach ($field['subfields'] ?? [] as $subfield) {
+                if (($subfield['type'] ?? null) === 'upload_multiple' && is_string($subfield['name'] ?? null)) {
+                    $keys[] = [$field['name'], $subfield['name']];
+                }
+            }
+        }
+
+        if (empty($keys)) {
+            return;
+        }
+
+        foreach ($requests as $request) {
+            $input = $request->request->all();
+            $changed = false;
+
+            foreach ($keys as [$name, $subfieldName]) {
+                $paths = $subfieldName === null
+                    ? [$name]
+                    : array_map(fn ($row) => $name.'.'.$row.'.'.$subfieldName, array_keys((array) $request->file($name)));
+
+                foreach ($paths as $path) {
+                    // The single hidden input always occupies the first text slot.
+                    $key = $path.'.0';
+                    $text = Arr::get($input, $key);
+                    if (! is_string($text) || ! ($request->file($key) instanceof UploadedFile)) {
+                        continue;
+                    }
+
+                    $metadata = json_decode($text);
+                    if (is_array($metadata) && is_string($metadata[0]->name ?? null)) {
+                        Arr::set($input, $key, null);
+                        $changed = true;
+                    }
+                }
+            }
+
+            if ($changed) {
+                $request->request->replace($input);
+            }
+        }
     }
 
     /**
