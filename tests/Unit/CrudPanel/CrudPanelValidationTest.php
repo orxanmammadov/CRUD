@@ -4,9 +4,11 @@ namespace Backpack\CRUD\Tests\Unit\CrudPanel;
 
 use Backpack\CRUD\app\Library\Validation\Rules\ValidUpload;
 use Backpack\CRUD\app\Library\Validation\Rules\ValidUploadMultiple;
+use Backpack\CRUD\Tests\config\Http\Requests\ConditionalRulesRequest;
 use Backpack\CRUD\Tests\config\Http\Requests\UserRequest;
 use Backpack\CRUD\Tests\config\Models\User;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Validation\ValidationException;
 
 /**
  * @covers Backpack\CRUD\app\Library\CrudPanel\Traits\Validation
@@ -18,6 +20,72 @@ use Illuminate\Http\UploadedFile;
  */
 class CrudPanelValidationTest extends \Backpack\CRUD\Tests\config\CrudPanel\BaseCrudPanel
 {
+    public function testItAcceptsValidConditionalFormRequestRules()
+    {
+        $this->assertInstanceOf(ConditionalRulesRequest::class, $this->validateConditionalRequest([
+            'check_name' => true,
+            'name' => 'abc',
+        ]));
+    }
+
+    public function testItSkipsConditionalFormRequestRulesWhenTheConditionIsFalse()
+    {
+        $this->assertInstanceOf(ConditionalRulesRequest::class, $this->validateConditionalRequest([
+            'check_name' => false,
+        ]));
+    }
+
+    public function testItValidatesConditionalAndControllerRulesOnDifferentAttributes()
+    {
+        try {
+            $this->validateConditionalRequest(['check_name' => true, 'name' => 'ab'], ['email' => 'required']);
+            $this->fail('Both the conditional name and required email rules should fail.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('name', $e->errors());
+            $this->assertArrayHasKey('email', $e->errors());
+        }
+    }
+
+    public function testItPreservesBothRulesWhenMergingOnTheSameAttribute()
+    {
+        foreach (['ab' => 'Min', 'abcdef' => 'Max'] as $name => $rule) {
+            try {
+                $this->validateConditionalRequest(['check_name' => true, 'name' => $name], ['name' => 'max:5']);
+                $this->fail("Expected the $rule rule to reject $name.");
+            } catch (ValidationException $e) {
+                $this->assertSame([$rule], array_keys($e->validator->failed()['name']));
+            }
+        }
+    }
+
+    public function testItAppliesConditionalRulesToDecodedJsonItems()
+    {
+        try {
+            $this->validateConditionalRequest([
+                'check_name' => false,
+                'items' => json_encode([['name' => 'abc'], ['name' => 'ab']]),
+            ]);
+            $this->fail('The second decoded item should fail the minimum length rule.');
+        } catch (ValidationException $e) {
+            $this->assertSame(['items.1.name' => ['Min' => ['3']]], $e->validator->failed());
+        }
+    }
+
+    private function validateConditionalRequest(array $data, array $rules = [])
+    {
+        $this->crudPanel->setModel(User::class);
+        $this->crudPanel->setValidation(ConditionalRulesRequest::class);
+        if ($rules) {
+            $this->crudPanel->setValidation($rules);
+        }
+
+        $request = request()->create('users/', 'POST', $data);
+        $this->app->instance('request', $request);
+        $this->crudPanel->setRequest($request);
+
+        return $this->crudPanel->validateRequest();
+    }
+
     public function testSingleUploadValidatesTheFileSelectedForStorage()
     {
         $this->crudPanel->setModel(User::class);
@@ -373,6 +441,73 @@ class CrudPanelValidationTest extends \Backpack\CRUD\Tests\config\CrudPanel\Base
         } catch (\Illuminate\Validation\ValidationException $e) {
             $this->assertEquals(['gallery.0.images' => ['The gallery images field must be a file of type: pdf.']], $e->errors());
         }
+    }
+
+    public function testItValidatesNestedMultipleUploadsWhenTheHiddenInputHoldsTheSelectedFileNames()
+    {
+        $this->crudPanel->setModel(User::class);
+        $this->crudPanel->addField([
+            'name' => 'gallery',
+            'type' => 'repeatable',
+            'subfields' => [['name' => 'images', 'type' => 'upload_multiple']],
+        ]);
+        $this->crudPanel->setValidation([
+            'gallery.*.images' => ValidUploadMultiple::field(['required', 'min:2'])->file('file|mimes:pdf'),
+        ]);
+
+        // the field's JS writes the selected file names into the hidden input,
+        // so a non-empty text and the first file share the same key
+        $selectedFiles = json_encode([['name' => 'test1.pdf'], ['name' => 'test2.pdf']]);
+
+        $request = request()->create('users/', 'POST', ['gallery' => [['images' => [$selectedFiles]]]], [], [
+            'gallery' => [['images' => [
+                UploadedFile::fake()->create('test1.pdf', 10),
+                UploadedFile::fake()->create('test2.pdf', 10),
+            ]]],
+        ]);
+
+        $this->crudPanel->setRequest($request);
+
+        $this->assertSame($request, $this->crudPanel->validateRequest());
+    }
+
+    public function testItValidatesMultipleUploadsWithADottedFieldName()
+    {
+        $this->crudPanel->setModel(User::class);
+        $this->crudPanel->addField(['name' => 'metadata.docs', 'type' => 'upload_multiple']);
+        $this->crudPanel->setValidation([
+            'metadata.docs' => ValidUploadMultiple::field('required')->file('file|mimes:pdf'),
+        ]);
+
+        $selected = json_encode([['name' => 'first.pdf', 'type' => 'application/pdf']]);
+        $file = UploadedFile::fake()->create('first.pdf', 10);
+        $request = request()->create('users/', 'POST', [
+            'metadata' => ['docs' => [$selected], 'title' => 'Documents'],
+        ], [], ['metadata' => ['docs' => [$file]]]);
+        $this->crudPanel->setRequest($request);
+
+        $validated = $this->crudPanel->validateRequest();
+
+        $this->assertSame($file, $validated->file('metadata.docs.0'));
+        $this->assertSame('Documents', $validated->input('metadata.title'));
+        $this->assertNull($validated->input('metadata.docs.0'));
+    }
+
+    public function testMultipleUploadCleanupLeavesUnrelatedInputCollisionsForLaravel()
+    {
+        $this->crudPanel->setModel(User::class);
+        $this->crudPanel->addField(['name' => 'docs', 'type' => 'upload_multiple']);
+        $selected = json_encode([['name' => 'first.pdf']]);
+        $input = ['docs' => ['other text', $selected], 'other' => [$selected]];
+        $request = request()->create('users/', 'POST', $input, [], [
+            'docs' => [UploadedFile::fake()->create('first.pdf'), UploadedFile::fake()->create('second.pdf')],
+            'other' => [UploadedFile::fake()->create('other.pdf')],
+        ]);
+        $this->crudPanel->setRequest($request);
+
+        $this->crudPanel->validateRequest();
+
+        $this->assertSame($input, $request->request->all());
     }
 
     public function testItValidatesNestedRulesAgainstJsonEncodedInputs()

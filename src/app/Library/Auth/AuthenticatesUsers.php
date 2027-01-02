@@ -6,6 +6,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cookie;
+use Illuminate\Support\Timebox;
 use Illuminate\Validation\ValidationException;
 
 trait AuthenticatesUsers
@@ -37,30 +38,35 @@ trait AuthenticatesUsers
     {
         $this->validateLogin($request);
 
-        // If the class is using the ThrottlesLogins trait, we can automatically throttle
-        // the login attempts for this application. We'll key this by the username and
-        // the IP address of the client making these requests into this application.
-        if (method_exists($this, 'hasTooManyLoginAttempts') &&
-            $this->hasTooManyLoginAttempts($request)) {
+        if ($this->limiter()->tooManyAttempts($this->publicThrottleKey($request), $this->maxAttempts())) {
             $this->fireLockoutEvent($request);
 
             return $this->sendLockoutResponse($request);
         }
 
-        if ($this->attemptLogin($request)) {
+        // Include provider lookup and cache work around the guard's own timebox.
+        // A private lockout skips the guard but must not return noticeably sooner.
+        return app(Timebox::class)->call(function (Timebox $timebox) use ($request) {
+            if ($this->hasTooManyLoginAttempts($request)) {
+                $this->fireLockoutEvent($request);
+
+                return $this->sendLockoutResponse($request);
+            }
+
+            if (! $this->attemptLogin($request)) {
+                $this->incrementLoginAttempts($request);
+
+                return $this->sendFailedLoginResponse($request);
+            }
+
+            $timebox->returnEarly();
+
             if (config('backpack.base.setup_email_verification_routes', false)) {
                 return $this->logoutIfEmailNotVerified($request);
             }
 
             return $this->sendLoginResponse($request);
-        }
-
-        // If the login attempt was unsuccessful we will increment the number of attempts
-        // to login and redirect the user back to the login form. Of course, when this
-        // user surpasses their maximum number of attempts they will get locked out.
-        $this->incrementLoginAttempts($request);
-
-        return $this->sendFailedLoginResponse($request);
+        }, config('auth.timebox_duration', 200000) + 50000);
     }
 
     /**
