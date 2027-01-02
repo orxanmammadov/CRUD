@@ -12,6 +12,14 @@ use Illuminate\Validation\ValidationException;
 
 trait ThrottlesLogins
 {
+    // The visible countdown must depend only on submitted input, never on a provider match.
+    protected function publicThrottleKey(Request $request): string
+    {
+        $login = Str::lower($request->input($this->username()));
+
+        return 'backpack:'.backpack_guard_name().':public:'.hash('sha256', $login).'|'.$request->ip();
+    }
+
     /**
      * Determine if the user has too many failed login attempts.
      *
@@ -33,9 +41,15 @@ trait ThrottlesLogins
      */
     protected function incrementLoginAttempts(Request $request)
     {
+        $this->incrementPublicLoginAttempts($request);
         $this->limiter()->hit(
             $this->throttleKey($request), $this->decayMinutes() * 60
         );
+    }
+
+    private function incrementPublicLoginAttempts(Request $request): void
+    {
+        $this->limiter()->hit($this->publicThrottleKey($request), $this->decayMinutes() * 60);
     }
 
     /**
@@ -48,9 +62,15 @@ trait ThrottlesLogins
      */
     protected function sendLockoutResponse(Request $request)
     {
-        $seconds = $this->limiter()->availableIn(
-            $this->throttleKey($request)
-        );
+        $key = $this->publicThrottleKey($request);
+        if (! $this->limiter()->tooManyAttempts($key, $this->maxAttempts())) {
+            // Only the account is limited. Count this as an ordinary failure for this login.
+            $this->incrementPublicLoginAttempts($request);
+
+            return $this->sendFailedLoginResponse($request);
+        }
+
+        $seconds = $this->limiter()->availableIn($key);
 
         throw ValidationException::withMessages([
             $this->username() => [Lang::get('auth.throttle', [
@@ -68,6 +88,7 @@ trait ThrottlesLogins
      */
     protected function clearLoginAttempts(Request $request)
     {
+        $this->limiter()->clear($this->publicThrottleKey($request));
         $this->limiter()->clear($this->throttleKey($request));
     }
 
